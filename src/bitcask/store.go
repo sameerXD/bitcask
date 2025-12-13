@@ -5,42 +5,131 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"sync"
 )
 
+/*
+*
+
+	added tombstone to keep deleted keys in ram
+	so that while any key while merging segments
+	do not come back to life.
+
+*
+*/
 type Entry struct {
 	Offset    int64
 	Size      int64
 	Tombstone bool
+	FileId    int
 }
 
 type Store struct {
-	file  *os.File
-	index map[string]Entry
+	dir          string
+	activeFile   *os.File
+	activeFileId int
+	index        map[string]Entry
+	segments     map[int]*os.File
+	mu           sync.RWMutex
 }
 
-func Open(path string) (*Store, error) {
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0644)
+func (s *Store) GetNextSegmentId() int {
+	return s.activeFileId + 1
+}
+
+func segmentPath(dir string, id int) string {
+	return filepath.Join(dir, fmt.Sprintf("data-%06d.data", id))
+}
+
+func Open(dir string) (*Store, error) {
+	store := &Store{
+		dir:      dir,
+		segments: make(map[int]*os.File),
+		index:    map[string]Entry{},
+	}
+
+	manifest, err := ReadManifest(dir)
 	if err != nil {
 		return nil, err
 	}
 
-	// store the open file os.file and the index empty map
-	s := &Store{
-		file:  f,
-		index: make(map[string]Entry),
+	if manifest.Active == 0 {
+		activeId := 1
+		activePath := segmentPath(dir, activeId)
+
+		file, err := os.Create(activePath)
+		if err != nil {
+			return nil, err
+		}
+
+		store.activeFile = file
+		store.activeFileId = activeId
+
+		manifest.Active = activeId
+		manifest.Segments = []int{activeId}
+		WriteManifest(dir, manifest)
+		return store, nil
 	}
 
-	if err := s.BuildIndex(); err != nil {
+	for _, id := range manifest.Segments {
+		path := segmentPath(dir, id)
+
+		if id == manifest.Active {
+			file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0644)
+
+			if err != nil {
+				return nil, err
+			}
+
+			store.activeFile = file
+			store.activeFileId = id
+		} else {
+			file, err := os.Open(path)
+			if err != nil {
+				return nil, err
+			}
+
+			store.segments[id] = file
+		}
+	}
+
+	if err := store.BuildIndex(); err != nil {
 		return nil, err
 	}
+	return store, nil
+}
 
-	return s, nil
+func (s *Store) rotateActice() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	oldId := s.activeFileId
+	s.activeFile.Sync()
+	s.activeFile.Close()
+
+	s.segments[oldId] = s.activeFile
+
+	newId := s.GetNextSegmentId()
+	newFile, err := os.Create(segmentPath(s.dir, newId))
+	if err != nil {
+		return err
+	}
+
+	s.activeFile = newFile
+	s.activeFileId = newId
+
+	manifest, _ := ReadManifest(s.dir)
+	manifest.Active = newId
+	manifest.Segments = append(manifest.Segments, newId)
+
+	return WriteManifest(s.dir, manifest)
 }
 
 func (s *Store) BuildIndex() error {
 	fmt.Println("building index")
 	// rewind the file pointer to the beginning of the file
-	_, err := s.file.Seek(0, io.SeekStart)
+	_, err := s.activeFile.Seek(0, io.SeekStart)
 	if err != nil {
 		return err
 	}
@@ -49,7 +138,7 @@ func (s *Store) BuildIndex() error {
 
 	for {
 		var keyLen uint32
-		err := binary.Read(s.file, binary.LittleEndian, &keyLen)
+		err := binary.Read(s.activeFile, binary.LittleEndian, &keyLen)
 
 		if err != nil {
 			fmt.Println(err)
@@ -57,12 +146,12 @@ func (s *Store) BuildIndex() error {
 		}
 
 		var valLen uint32
-		if err := binary.Read(s.file, binary.LittleEndian, &valLen); err != nil {
+		if err := binary.Read(s.activeFile, binary.LittleEndian, &valLen); err != nil {
 			break
 		}
 
 		var tombstone byte
-		if err := binary.Read(s.file, binary.LittleEndian, &tombstone); err != nil {
+		if err := binary.Read(s.activeFile, binary.LittleEndian, &tombstone); err != nil {
 			break
 		}
 
@@ -71,13 +160,13 @@ func (s *Store) BuildIndex() error {
 		recordSize := 4 + 4 + 1 + int64(keyLen) + int64(valLen)
 
 		key := make([]byte, keyLen)
-		if _, err := io.ReadFull(s.file, key); err != nil {
+		if _, err := io.ReadFull(s.activeFile, key); err != nil {
 			break
 		}
 
 		fmt.Println("found key ", string(key))
 
-		if _, err := s.file.Seek(int64(valLen), io.SeekCurrent); err != nil {
+		if _, err := s.activeFile.Seek(int64(valLen), io.SeekCurrent); err != nil {
 			break
 		}
 
@@ -94,7 +183,7 @@ func (s *Store) BuildIndex() error {
 }
 
 func (s *Store) Put(key, value []byte) error {
-	offset, _ := s.file.Seek(0, io.SeekEnd)
+	offset, _ := s.activeFile.Seek(0, io.SeekEnd)
 
 	r := &Record{
 		key:       key,
@@ -102,7 +191,7 @@ func (s *Store) Put(key, value []byte) error {
 		tombstone: false,
 	}
 
-	if err := r.Encode(s.file); err != nil {
+	if err := r.Encode(s.activeFile); err != nil {
 		return err
 	}
 
@@ -111,8 +200,14 @@ func (s *Store) Put(key, value []byte) error {
 	s.index[string(key)] = Entry{
 		Offset: offset,
 		Size:   size,
+		FileId: s.activeFileId,
 	}
 
+	fileInfo, _ := s.activeFile.Stat()
+	fmt.Printf("current size of file is ", fileInfo.Size())
+	if fileInfo.Size() > 10 {
+		s.rotateActice()
+	}
 	return nil
 }
 
@@ -125,13 +220,19 @@ func (s *Store) Get(key []byte) ([]byte, error) {
 	if ent.Tombstone {
 		return nil, fmt.Errorf("this key is deleted")
 	}
+	fmt.Println("searching in segment", ent.FileId)
 
-	if _, err := s.file.Seek(ent.Offset, io.SeekStart); err != nil {
-		fmt.Println("error while seeking the file")
+	file, exists := s.segments[ent.FileId]
+	if !exists {
+		return nil, fmt.Errorf("segment file do not exists")
+	}
+
+	if _, err := file.Seek(ent.Offset, io.SeekStart); err != nil {
+		fmt.Println("error while seeking the file", err)
 		return nil, err
 	}
 
-	rec, err := DecodedRecord(s.file)
+	rec, err := DecodedRecord(file)
 	if err != nil {
 		return nil, err
 	}
@@ -150,7 +251,7 @@ func (s *Store) Delete(key []byte) (uint8, error) {
 	if ent.Tombstone {
 		return 0, fmt.Errorf("key is already deleted")
 	}
-	offset, err := s.file.Seek(0, io.SeekEnd)
+	offset, err := s.activeFile.Seek(0, io.SeekEnd)
 
 	if err != nil {
 		return 0, fmt.Errorf("error whike seeking the file")
@@ -163,7 +264,7 @@ func (s *Store) Delete(key []byte) (uint8, error) {
 		tombstone: true,
 	}
 
-	if err := rec.Encode(s.file); err != nil {
+	if err := rec.Encode(s.activeFile); err != nil {
 		return 0, fmt.Errorf("err while encoding tombstone")
 	}
 

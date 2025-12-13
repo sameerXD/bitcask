@@ -13,7 +13,7 @@ var store *bitcask.Store
 
 func main() {
 	var err error
-	store, err = bitcask.Open("data/data.dat")
+	store, err = bitcask.Open("data")
 	if err != nil {
 		log.Fatal(err)
 	}
