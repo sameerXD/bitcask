@@ -60,7 +60,7 @@ func handleGet(w http.ResponseWriter, r *http.Request) {
 
 	value, err := store.Get([]byte(key))
 	if err != nil {
-		http.Error(w, "key not found", http.StatusNotFound)
+		http.Error(w, err.Error(), http.StatusNotFound)
 	}
 	w.WriteHeader(http.StatusOK)
 	w.Write([]byte(value))
