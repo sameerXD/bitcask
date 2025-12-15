@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"sync"
 )
 
@@ -43,6 +42,24 @@ func segmentPath(dir string, id int) string {
 	return filepath.Join(dir, fmt.Sprintf("data-%06d.data", id))
 }
 
+func CreateManifestAndActiveFile(store *Store, manifest *Manifest) error {
+	activeId := 1
+	activePath := segmentPath(store.dir, activeId)
+
+	file, err := os.Create(activePath)
+	if err != nil {
+		return err
+	}
+
+	store.activeFile = file
+	store.activeFileId = activeId
+
+	manifest.Active = activeId
+	manifest.Segments = []int{activeId}
+	WriteManifest(store.dir, manifest)
+	return nil
+}
+
 func Open(dir string) (*Store, error) {
 	store := &Store{
 		dir:      dir,
@@ -56,20 +73,9 @@ func Open(dir string) (*Store, error) {
 	}
 
 	if manifest.Active == 0 {
-		activeId := 1
-		activePath := segmentPath(dir, activeId)
-
-		file, err := os.Create(activePath)
-		if err != nil {
+		if err := CreateManifestAndActiveFile(store, manifest); err != nil {
 			return nil, err
 		}
-
-		store.activeFile = file
-		store.activeFileId = activeId
-
-		manifest.Active = activeId
-		manifest.Segments = []int{activeId}
-		WriteManifest(dir, manifest)
 		return store, nil
 	}
 
@@ -85,9 +91,8 @@ func Open(dir string) (*Store, error) {
 
 			store.activeFile = file
 			store.activeFileId = id
-		} else {
-			store.segments = append(store.segments, id)
 		}
+		store.segments = append(store.segments, id)
 	}
 
 	if err := store.BuildIndex(); err != nil {
@@ -100,13 +105,9 @@ func (s *Store) rotateActice() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	oldId := s.activeFileId
+	// oldId := s.activeFileId
 	s.activeFile.Sync()
 	s.activeFile.Close()
-
-	s.segments = slices.DeleteFunc(s.segments, func(segmentId int) bool {
-		return segmentId != oldId
-	})
 
 	newId := s.GetNextSegmentId()
 	newFile, err := os.Create(segmentPath(s.dir, newId))
@@ -116,7 +117,7 @@ func (s *Store) rotateActice() error {
 
 	s.activeFile = newFile
 	s.activeFileId = newId
-
+	s.segments = append(s.segments, newId)
 	manifest, _ := ReadManifest(s.dir)
 	manifest.Active = newId
 	manifest.Segments = append(manifest.Segments, newId)
@@ -124,72 +125,9 @@ func (s *Store) rotateActice() error {
 	return WriteManifest(s.dir, manifest)
 }
 
-func (s *Store) BuildIndex() error {
-	fmt.Println("building index")
-
-	for _, id := range s.segments {
-		var file *os.File
-		var err error
-		file, err = os.Open(segmentPath(s.dir, id))
-		if err != nil {
-			return err
-		}
-
-		_, err = file.Seek(0, io.SeekStart)
-		if err != nil {
-			return err
-		}
-
-		offset := int64(0)
-
-		for {
-			var keyLen uint32
-			err := binary.Read(file, binary.LittleEndian, &keyLen)
-
-			if err != nil {
-				fmt.Println(err)
-				break //end of the file or corrupted
-			}
-
-			var valLen uint32
-			if err := binary.Read(file, binary.LittleEndian, &valLen); err != nil {
-				break
-			}
-
-			var tombstone byte
-			if err := binary.Read(file, binary.LittleEndian, &tombstone); err != nil {
-				break
-			}
-
-			isTombstone := tombstone == 1
-
-			recordSize := 4 + 4 + 1 + int64(keyLen) + int64(valLen)
-
-			key := make([]byte, keyLen)
-			if _, err := io.ReadFull(file, key); err != nil {
-				break
-			}
-
-			fmt.Println("found key ", string(key))
-
-			if _, err := file.Seek(int64(valLen), io.SeekCurrent); err != nil {
-				break
-			}
-
-			s.index[string(key)] = Entry{
-				Offset:    offset,
-				Size:      recordSize,
-				Tombstone: isTombstone,
-				FileId:    id,
-			}
-
-			offset += recordSize
-		}
-
-	}
-
+func (s *Store) BuildIndexFromFile(file *os.File, fileId int) error {
 	// rewind the file pointer to the beginning of the file
-	_, err := s.activeFile.Seek(0, io.SeekStart)
+	_, err := file.Seek(0, io.SeekStart)
 	if err != nil {
 		return err
 	}
@@ -198,7 +136,7 @@ func (s *Store) BuildIndex() error {
 
 	for {
 		var keyLen uint32
-		err := binary.Read(s.activeFile, binary.LittleEndian, &keyLen)
+		err := binary.Read(file, binary.LittleEndian, &keyLen)
 
 		if err != nil {
 			fmt.Println(err)
@@ -206,12 +144,12 @@ func (s *Store) BuildIndex() error {
 		}
 
 		var valLen uint32
-		if err := binary.Read(s.activeFile, binary.LittleEndian, &valLen); err != nil {
+		if err := binary.Read(file, binary.LittleEndian, &valLen); err != nil {
 			break
 		}
 
 		var tombstone byte
-		if err := binary.Read(s.activeFile, binary.LittleEndian, &tombstone); err != nil {
+		if err := binary.Read(file, binary.LittleEndian, &tombstone); err != nil {
 			break
 		}
 
@@ -220,25 +158,43 @@ func (s *Store) BuildIndex() error {
 		recordSize := 4 + 4 + 1 + int64(keyLen) + int64(valLen)
 
 		key := make([]byte, keyLen)
-		if _, err := io.ReadFull(s.activeFile, key); err != nil {
+		if _, err := io.ReadFull(file, key); err != nil {
 			break
 		}
 
 		fmt.Println("found key ", string(key))
 
-		if _, err := s.activeFile.Seek(int64(valLen), io.SeekCurrent); err != nil {
+		if _, err := file.Seek(int64(valLen), io.SeekCurrent); err != nil {
 			break
 		}
 
-		// update index (latest value)
 		s.index[string(key)] = Entry{
 			Offset:    offset,
 			Size:      recordSize,
 			Tombstone: isTombstone,
-			FileId:    s.activeFileId,
+			FileId:    fileId,
 		}
 
 		offset += recordSize
+	}
+	return nil
+}
+
+func (s *Store) BuildIndex() error {
+	fmt.Println("building index")
+
+	for _, id := range s.segments {
+		file, err := os.Open(segmentPath(s.dir, id))
+		if err != nil {
+			return err
+		}
+		if err := s.BuildIndexFromFile(file, id); err != nil {
+			return err
+		}
+	}
+
+	if err := s.BuildIndexFromFile(s.activeFile, s.activeFileId); err != nil {
+		return err
 	}
 
 	return nil
@@ -354,4 +310,27 @@ func (s *Store) Delete(key []byte) (uint8, error) {
 		s.rotateActice()
 	}
 	return 1, nil
+}
+
+func (s *Store) Truncate() error {
+	for _, id := range s.segments {
+		fmt.Println("removing file := ", id)
+		if err := os.Remove(segmentPath(s.dir, id)); err != nil {
+			return err
+		}
+	}
+
+	// if err := os.Remove(segmentPath(s.dir, s.activeFileId)); err != nil {
+	// 	return err
+	// }
+
+	manifest, err := ReadManifest(s.dir)
+	if err != nil {
+		return err
+	}
+
+	if err := CreateManifestAndActiveFile(s, manifest); err != nil {
+		return err
+	}
+	return nil
 }

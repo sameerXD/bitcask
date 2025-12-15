@@ -21,6 +21,8 @@ func main() {
 	http.HandleFunc("/put", handlePut)
 	http.HandleFunc("/get", handleGet)
 	http.HandleFunc("/delete", handleDelete)
+	http.HandleFunc("POST /truncate", handleTruncate)
+
 	port := ":3000"
 
 	fmt.Println("server is running on port ", port)
@@ -89,4 +91,13 @@ func handleDelete(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	json.NewEncoder(w).Encode(response)
+}
+
+func handleTruncate(w http.ResponseWriter, r *http.Request) {
+	if err := store.Truncate(); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	w.WriteHeader(http.StatusOK)
 }
