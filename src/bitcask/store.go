@@ -4,8 +4,10 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 )
 
@@ -32,10 +34,19 @@ type Store struct {
 	index        map[string]Entry
 	segments     []int
 	mu           sync.RWMutex
+	compacting   bool
+	compMu       sync.Mutex
 }
 
 func (s *Store) GetNextSegmentId() int {
-	return s.activeFileId + 1
+	var maxIndexOfSegment = -1
+
+	for _, id := range s.segments {
+		if id >= maxIndexOfSegment {
+			maxIndexOfSegment = id
+		}
+	}
+	return maxIndexOfSegment + 1
 }
 
 func segmentPath(dir string, id int) string {
@@ -43,19 +54,19 @@ func segmentPath(dir string, id int) string {
 }
 
 func CreateManifestAndActiveFile(store *Store, manifest *Manifest) error {
-	activeId := 1
-	activePath := segmentPath(store.dir, activeId)
+	newActiveSegemntId := 1
+	newActiceSegmentPath := segmentPath(store.dir, newActiveSegemntId)
 
-	file, err := os.Create(activePath)
+	newActiveSegment, err := os.Create(newActiceSegmentPath)
 	if err != nil {
 		return err
 	}
 
-	store.activeFile = file
-	store.activeFileId = activeId
-
-	manifest.Active = activeId
-	manifest.Segments = []int{activeId}
+	store.activeFile = newActiveSegment
+	store.activeFileId = newActiveSegemntId
+	store.segments = []int{newActiveSegemntId}
+	manifest.Active = newActiveSegemntId
+	manifest.Segments = []int{newActiveSegemntId}
 	WriteManifest(store.dir, manifest)
 	return nil
 }
@@ -121,8 +132,11 @@ func (s *Store) rotateActice() error {
 	manifest, _ := ReadManifest(s.dir)
 	manifest.Active = newId
 	manifest.Segments = append(manifest.Segments, newId)
-
-	return WriteManifest(s.dir, manifest)
+	if err := WriteManifest(s.dir, manifest); err != nil {
+		return err
+	}
+	go s.tryCompact()
+	return nil
 }
 
 func (s *Store) BuildIndexFromFile(file *os.File, fileId int) error {
@@ -216,9 +230,10 @@ func (s *Store) Put(key, value []byte) error {
 	size := 4 + 4 + 1 + int64(len(key)) + int64(len(value))
 
 	s.index[string(key)] = Entry{
-		Offset: offset,
-		Size:   size,
-		FileId: s.activeFileId,
+		Offset:    offset,
+		Size:      size,
+		FileId:    s.activeFileId,
+		Tombstone: false,
 	}
 
 	fileInfo, _ := s.activeFile.Stat()
@@ -320,17 +335,174 @@ func (s *Store) Truncate() error {
 		}
 	}
 
-	// if err := os.Remove(segmentPath(s.dir, s.activeFileId)); err != nil {
-	// 	return err
-	// }
-
 	manifest, err := ReadManifest(s.dir)
 	if err != nil {
 		return err
 	}
 
+	s.index = map[string]Entry{}
 	if err := CreateManifestAndActiveFile(s, manifest); err != nil {
 		return err
 	}
+
 	return nil
+}
+
+/*
+*
+
+	filter out the non active segments and only loop through its keys.
+	because lets say if u only loop keys which are not part of active segment
+	and in the mean time there is a new segment created and you will accidently loop through it.
+	so initially filter out the immutable segments bec at any perticular time there can be a new active segment.
+
+*
+*/
+func (s *Store) Compaction() error {
+	manifest, err := ReadManifest(s.dir)
+	if err != nil {
+		return err
+	}
+
+	// collect all immutable files
+	compactSet := []int{}
+	for _, fileId := range manifest.Segments {
+		if fileId != s.activeFileId {
+			compactSet = append(compactSet, fileId)
+		}
+	}
+
+	if len(compactSet) == 0 {
+		return nil
+	}
+
+	// create new segment which will have the compacted data
+	newSegmentId := s.GetNextSegmentId()
+	tempPath := segmentPath(s.dir, newSegmentId) + ".tmp"
+	newSegmentFile, err := os.Create(tempPath)
+
+	if err != nil {
+		return err
+	}
+
+	newIndex := map[string]Entry{}
+	offset := int64(0)
+
+	// take snapshot of s.index
+	s.mu.RLock()
+	indexSnapshot := make(map[string]Entry, len(s.index))
+	maps.Copy(indexSnapshot, s.index)
+	s.mu.RUnlock()
+
+	// compact the keys in immutable files into the new segment while ignoring the tombstone values
+	// create data in new index file for the new compacted file
+	for key, entry := range indexSnapshot {
+		isFileIdActice := !slices.Contains(compactSet, entry.FileId)
+		if isFileIdActice {
+			continue
+		}
+
+		if entry.Tombstone {
+			continue
+		}
+
+		oldFile, err := os.Open(segmentPath(s.dir, entry.FileId))
+		if err != nil {
+			return err
+		}
+
+		if _, err := oldFile.Seek(entry.Offset, io.SeekStart); err != nil {
+			oldFile.Close()
+			return err
+		}
+
+		rec, err := DecodedRecord(oldFile)
+		oldFile.Close()
+		if err != nil {
+			return err
+		}
+
+		written, err := EncodeRecordAt(newSegmentFile, rec)
+		if err != nil {
+			return err
+		}
+
+		newIndex[key] = Entry{
+			Offset:    offset,
+			Size:      written,
+			Tombstone: false,
+			FileId:    newSegmentId,
+		}
+		offset += written
+	}
+
+	// sync and close the new compacted file
+	newSegmentFile.Sync()
+	newSegmentFile.Close()
+	finalPath := segmentPath(s.dir, newSegmentId)
+	os.Rename(tempPath, finalPath)
+
+	// replace the new index keys with the ones in ram
+	s.mu.Lock()
+	for key, newEnt := range newIndex {
+		cur := s.index[key]
+
+		if slices.Contains(compactSet, cur.FileId) {
+			s.index[key] = newEnt
+		}
+	}
+	s.mu.Unlock()
+
+	// update the manifest file and ram active segments
+	newSegments := []int{manifest.Active, newSegmentId}
+
+	s.mu.Lock()
+	s.segments = newSegments
+	s.mu.Unlock()
+
+	manifest.Segments = newSegments
+	if err := WriteManifest(s.dir, manifest); err != nil {
+		return err
+	}
+
+	// remove the old segments
+	for _, fileId := range compactSet {
+		if err := os.Remove(segmentPath(s.dir, fileId)); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (s *Store) tryCompact() {
+	fmt.Println("Inside Compaction")
+	s.compMu.Lock()
+	if s.compacting {
+		s.compMu.Unlock()
+		fmt.Println("Compaction already going on :")
+		return
+	}
+	s.compacting = true
+	s.compMu.Unlock()
+
+	defer func() {
+		s.compMu.Lock()
+		s.compacting = false
+		s.compMu.Unlock()
+	}()
+
+	manifest, err := ReadManifest(s.dir)
+	if err != nil {
+		return
+	}
+
+	if len(manifest.Segments) < 5 {
+		return
+	}
+
+	fmt.Println("Running Compaction")
+	if err := s.Compaction(); err != nil {
+		fmt.Println("Compaction error :", err)
+	}
 }

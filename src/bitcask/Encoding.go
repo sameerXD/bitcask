@@ -12,6 +12,43 @@ type Record struct {
 	tombstone bool
 }
 
+func EncodeRecordAt(file io.Writer, rec *Record) (int64, error) {
+	keyLen := uint32(len(rec.key))
+	valueLen := uint32(len(rec.value))
+	recordSize := 4 + 4 + 1 + int64(keyLen) + int64(valueLen)
+
+	if err := binary.Write(file, binary.LittleEndian, keyLen); err != nil {
+		fmt.Printf("error while converting keylen to binary %s \n", err)
+		return 0, err
+	}
+
+	if err := binary.Write(file, binary.LittleEndian, valueLen); err != nil {
+		fmt.Printf("error while converting valuelen to binary %s \n", err)
+		return 0, err
+	}
+
+	tombstone := byte(0)
+	if rec.tombstone {
+		tombstone = 1
+	}
+	if err := binary.Write(file, binary.LittleEndian, tombstone); err != nil {
+		fmt.Printf("error while writing tombstone bytes into the file %s \n", err)
+		return 0, err
+	}
+
+	if _, err := file.Write(rec.key); err != nil {
+		fmt.Printf("error while writing key bytes into the file %s \n", err)
+		return 0, err
+	}
+
+	if _, err := file.Write(rec.value); err != nil {
+		fmt.Printf("error while writing value bytes into the file %s \n", err)
+		return 0, err
+	}
+
+	return recordSize, nil
+}
+
 func (r *Record) Encode(w io.Writer) error {
 	keyLen := uint32(len(r.key))
 	valueLen := uint32(len(r.value))

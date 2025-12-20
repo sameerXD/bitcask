@@ -22,6 +22,7 @@ func main() {
 	http.HandleFunc("/get", handleGet)
 	http.HandleFunc("/delete", handleDelete)
 	http.HandleFunc("POST /truncate", handleTruncate)
+	http.HandleFunc("POST /compact", handleCompaction)
 
 	port := ":3000"
 
@@ -95,6 +96,15 @@ func handleDelete(w http.ResponseWriter, r *http.Request) {
 
 func handleTruncate(w http.ResponseWriter, r *http.Request) {
 	if err := store.Truncate(); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	w.WriteHeader(http.StatusOK)
+}
+
+func handleCompaction(w http.ResponseWriter, r *http.Request) {
+	if err := store.Compaction(); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
